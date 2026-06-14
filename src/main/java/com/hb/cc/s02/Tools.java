@@ -1,0 +1,277 @@
+package com.hb.cc.s02;
+
+import dev.langchain4j.agent.tool.ToolSpecification;
+import dev.langchain4j.model.chat.request.json.JsonIntegerSchema;
+import dev.langchain4j.model.chat.request.json.JsonObjectSchema;
+import dev.langchain4j.model.chat.request.json.JsonStringSchema;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.FileSystems;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.PathMatcher;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+
+/**
+ * Tool implementations and the dispatch table.
+ *
+ * <p>Java port of the s02 Python module. The intent is to keep the structure
+ * exactly parallel to the teaching example — there are five tool functions
+ * ({@link #runBash}, {@link #runRead}, {@link #runWrite}, {@link #runEdit},
+ * {@link #runGlob}) plus a {@code TOOL_HANDLERS} dispatch map ({@link #handlers}).
+ *
+ * <pre>
+ * Adding a tool = add one entry to {@link #specifications()}
+ *               + add one mapping to {@link #handlers(Path)}.
+ * </pre>
+ */
+public final class Tools {
+
+    /** Dangerous bash patterns blocked at the boundary, matching code.py. */
+    private static final List<String> DANGEROUS_BASH = List.of(
+            "rm -rf /", "sudo", "shutdown", "reboot", "> /dev/");
+
+    private static final int BASH_TIMEOUT_SECONDS = 120;
+    private static final int BASH_MAX_OUTPUT = 50_000;
+
+    private Tools() {}
+
+    // ═══════════════════════════════════════════════════════════
+    //  FROM s01 (unchanged in spirit) — run_bash
+    // ═══════════════════════════════════════════════════════════
+
+    public static String runBash(Path workdir, String command) {
+        for (String pattern : DANGEROUS_BASH) {
+            if (command.contains(pattern)) {
+                return "Error: Dangerous command blocked";
+            }
+        }
+        try {
+            ProcessBuilder pb = new ProcessBuilder("/bin/sh", "-c", command)
+                    .directory(workdir.toFile())
+                    .redirectErrorStream(true);
+            Process p = pb.start();
+            if (!p.waitFor(BASH_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                return "Error: Timeout (" + BASH_TIMEOUT_SECONDS + "s)";
+            }
+            String out;
+            try (var in = p.getInputStream()) {
+                out = new String(in.readAllBytes(), StandardCharsets.UTF_8).strip();
+            }
+            if (out.isEmpty()) {
+                return "(no output)";
+            }
+            return out.length() > BASH_MAX_OUTPUT ? out.substring(0, BASH_MAX_OUTPUT) : out;
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return "Error: Interrupted";
+        } catch (IOException e) {
+            return "Error: " + e.getMessage();
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    //  NEW in s02 — file tools (read / write / edit) + glob
+    // ═══════════════════════════════════════════════════════════
+
+    public static String runRead(Path workdir, String path, Integer limit) {
+        try {
+            Path file = PathSafety.safePath(workdir, path);
+            List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
+            if (limit != null && limit > 0 && limit < lines.size()) {
+                List<String> trimmed = new ArrayList<>(lines.subList(0, limit));
+                trimmed.add("... (" + (lines.size() - limit) + " more lines)");
+                lines = trimmed;
+            }
+            return String.join("\n", lines);
+        } catch (Exception e) {
+            return "Error: " + e.getMessage();
+        }
+    }
+
+    public static String runWrite(Path workdir, String path, String content) {
+        try {
+            Path file = PathSafety.safePath(workdir, path);
+            if (file.getParent() != null) {
+                Files.createDirectories(file.getParent());
+            }
+            byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+            Files.write(file, bytes);
+            return "Wrote " + bytes.length + " bytes to " + path;
+        } catch (Exception e) {
+            return "Error: " + e.getMessage();
+        }
+    }
+
+    public static String runEdit(Path workdir, String path, String oldText, String newText) {
+        try {
+            Path file = PathSafety.safePath(workdir, path);
+            String text = Files.readString(file, StandardCharsets.UTF_8);
+            int idx = text.indexOf(oldText);
+            if (idx < 0) {
+                return "Error: text not found in " + path;
+            }
+            String replaced = text.substring(0, idx) + newText + text.substring(idx + oldText.length());
+            Files.writeString(file, replaced, StandardCharsets.UTF_8);
+            return "Edited " + path;
+        } catch (Exception e) {
+            return "Error: " + e.getMessage();
+        }
+    }
+
+    public static String runGlob(Path workdir, String pattern) {
+        try {
+            List<String> matches = collectGlob(workdir, pattern);
+            Collections.sort(matches);
+            return matches.isEmpty() ? "(no matches)" : String.join("\n", matches);
+        } catch (Exception e) {
+            return "Error: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Walk the workspace and return paths (relative to {@code workdir}) that
+     * match the given glob. Mirrors Python's {@code glob.glob(pattern, root_dir=WORKDIR)}.
+     */
+    private static List<String> collectGlob(Path workdir, String pattern) throws IOException {
+        PathMatcher matcher = FileSystems.getDefault().getPathMatcher("glob:" + pattern);
+        boolean recursive = pattern.contains("**");
+
+        if (!recursive && !pattern.contains("/")) {
+            // Top-level only — cheap path
+            try (DirectoryStream<Path> stream = Files.newDirectoryStream(workdir)) {
+                List<String> out = new ArrayList<>();
+                for (Path entry : stream) {
+                    Path rel = workdir.relativize(entry);
+                    if (matcher.matches(rel)) {
+                        out.add(rel.toString());
+                    }
+                }
+                return out;
+            }
+        }
+
+        try (Stream<Path> walk = Files.walk(workdir)) {
+            return walk.filter(p -> !p.equals(workdir))
+                    .map(workdir::relativize)
+                    .filter(matcher::matches)
+                    .map(Path::toString)
+                    .collect(Collectors.toList());
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    //  Tool definitions — what the model sees (JSON schema)
+    // ═══════════════════════════════════════════════════════════
+
+    public static List<ToolSpecification> specifications() {
+        ToolSpecification bash = ToolSpecification.builder()
+                .name("bash")
+                .description("Run a shell command.")
+                .parameters(JsonObjectSchema.builder()
+                        .addStringProperty("command", "Shell command to execute")
+                        .required("command")
+                        .build())
+                .build();
+
+        ToolSpecification readFile = ToolSpecification.builder()
+                .name("read_file")
+                .description("Read file contents.")
+                .parameters(JsonObjectSchema.builder()
+                        .addProperty("path", new JsonStringSchema())
+                        .addProperty("limit", JsonIntegerSchema.builder()
+                                .description("Optional cap on the number of lines returned")
+                                .build())
+                        .required("path")
+                        .build())
+                .build();
+
+        ToolSpecification writeFile = ToolSpecification.builder()
+                .name("write_file")
+                .description("Write content to a file.")
+                .parameters(JsonObjectSchema.builder()
+                        .addStringProperty("path")
+                        .addStringProperty("content")
+                        .required("path", "content")
+                        .build())
+                .build();
+
+        ToolSpecification editFile = ToolSpecification.builder()
+                .name("edit_file")
+                .description("Replace exact text in a file once.")
+                .parameters(JsonObjectSchema.builder()
+                        .addStringProperty("path")
+                        .addStringProperty("old_text")
+                        .addStringProperty("new_text")
+                        .required("path", "old_text", "new_text")
+                        .build())
+                .build();
+
+        ToolSpecification glob = ToolSpecification.builder()
+                .name("glob")
+                .description("Find files matching a glob pattern.")
+                .parameters(JsonObjectSchema.builder()
+                        .addStringProperty("pattern", "Glob pattern, e.g. '**/*.java'")
+                        .required("pattern")
+                        .build())
+                .build();
+
+        return List.of(bash, readFile, writeFile, editFile, glob);
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    //  Dispatch map — the "add a tool, add just one line" idea
+    // ═══════════════════════════════════════════════════════════
+
+    public static Map<String, ToolHandler> handlers(Path workdir) {
+        Map<String, ToolHandler> map = new LinkedHashMap<>();
+
+        map.put("bash", args ->
+                runBash(workdir, asString(args, "command")));
+
+        map.put("read_file", args ->
+                runRead(workdir, asString(args, "path"), asInteger(args, "limit")));
+
+        map.put("write_file", args ->
+                runWrite(workdir, asString(args, "path"), asString(args, "content")));
+
+        map.put("edit_file", args ->
+                runEdit(workdir,
+                        asString(args, "path"),
+                        asString(args, "old_text"),
+                        asString(args, "new_text")));
+
+        map.put("glob", args ->
+                runGlob(workdir, asString(args, "pattern")));
+
+        return map;
+    }
+
+    // ----- argument coercion helpers --------------------------------------
+
+    private static String asString(Map<String, Object> args, String key) {
+        Object v = args.get(key);
+        return v == null ? null : v.toString();
+    }
+
+    private static Integer asInteger(Map<String, Object> args, String key) {
+        Object v = args.get(key);
+        if (v == null) return null;
+        if (v instanceof Number n) return n.intValue();
+        try {
+            return Integer.parseInt(v.toString());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+}
