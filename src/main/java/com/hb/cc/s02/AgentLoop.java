@@ -9,7 +9,7 @@ import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.ToolExecutionResultMessage;
 import dev.langchain4j.data.message.UserMessage;
-import dev.langchain4j.model.chat.ChatModel;
+import dev.langchain4j.model.chat.StreamingChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.output.FinishReason;
@@ -20,12 +20,18 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * The s02 agent loop.
+ * The s02 agent loop — streaming variant.
  *
  * <p>Structure is identical to s01: send messages → check stop reason → if
  * the model requested tools, execute each one and feed results back. The
  * only change vs. s01 is the tool execution line — instead of a hard-coded
  * {@code runBash(...)} call, we look the handler up in the dispatch map.
+ *
+ * <p>Each model turn streams through a {@link StreamingPrinter}: visible
+ * response tokens render in the terminal default color, thinking tokens
+ * render dimmed (gray), and the assembled {@link ChatResponse} is collected
+ * via a {@code CompletableFuture} which we await synchronously before
+ * inspecting the finish reason.
  *
  * <pre>
  * s01: output = run_bash(block.input["command"])
@@ -41,12 +47,12 @@ public final class AgentLoop {
     private static final String YELLOW = ESC + "[33m";
     private static final String RESET = ESC + "[0m";
 
-    private final ChatModel model;
+    private final StreamingChatModel model;
     private final SystemMessage system;
     private final List<ToolSpecification> toolSpecs;
     private final Map<String, ToolHandler> handlers;
 
-    public AgentLoop(ChatModel model,
+    public AgentLoop(StreamingChatModel model,
                      SystemMessage system,
                      List<ToolSpecification> toolSpecs,
                      Map<String, ToolHandler> handlers) {
@@ -63,7 +69,7 @@ public final class AgentLoop {
      * tool-result turn for each iteration are appended.
      */
     public AiMessage run(List<ChatMessage> history) {
-        AiMessage last = null;
+        AiMessage last;
         while (true) {
             List<ChatMessage> messages = new ArrayList<>();
             messages.add(system);
@@ -74,7 +80,9 @@ public final class AgentLoop {
                     .toolSpecifications(toolSpecs)
                     .build();
 
-            ChatResponse response = model.chat(request);
+            StreamingPrinter printer = new StreamingPrinter();
+            model.chat(request, printer);
+            ChatResponse response = printer.future().join();
             AiMessage aiMessage = response.aiMessage();
             history.add(aiMessage);
             last = aiMessage;

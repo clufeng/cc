@@ -4,8 +4,8 @@ import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.SystemMessage;
-import dev.langchain4j.model.anthropic.AnthropicChatModel;
-import dev.langchain4j.model.chat.ChatModel;
+import dev.langchain4j.model.anthropic.AnthropicStreamingChatModel;
+import dev.langchain4j.model.chat.StreamingChatModel;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -18,7 +18,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * s02: Tool Use — REPL entry point.
+ * s02: Tool Use — REPL entry point (streaming).
  *
  * <p>Run with: {@code mvn -q exec:java -Dexec.mainClass=com.hb.cc.s02.Main}
  *
@@ -30,7 +30,8 @@ import java.util.Map;
  * </ul>
  *
  * <p>Functional parity with the Python s02 teaching example: same five tools,
- * same dispatch map, same {@code while(true)} loop.
+ * same dispatch map, same {@code while(true)} loop. This Java variant streams
+ * tokens to stdout as they arrive and renders the model's thinking dimmed.
  */
 public final class Main {
 
@@ -38,6 +39,8 @@ public final class Main {
     private static final String CYAN = ESC + "[36m";
     private static final String RESET = ESC + "[0m";
 
+    /** Anthropic extended thinking budget. ~2k tokens is plenty for s02-shaped tasks. */
+    private static final int THINKING_BUDGET_TOKENS = 2000;
 
     private Main() {}
 
@@ -48,14 +51,19 @@ public final class Main {
         String modelId = required("MODEL_ID");
         String baseUrl = System.getenv("ANTHROPIC_BASE_URL");
 
-        AnthropicChatModel.AnthropicChatModelBuilder modelBuilder = AnthropicChatModel.builder()
-                .apiKey(apiKey)
-                .modelName(modelId)
-                .maxTokens(8000);
+        AnthropicStreamingChatModel.AnthropicStreamingChatModelBuilder modelBuilder =
+                AnthropicStreamingChatModel.builder()
+                        .apiKey(apiKey)
+                        .modelName(modelId)
+                        .maxTokens(8000)
+                        .thinkingType("enabled")
+                        .thinkingBudgetTokens(THINKING_BUDGET_TOKENS)
+                        .returnThinking(true)
+                        .sendThinking(true);
         if (baseUrl != null && !baseUrl.isBlank()) {
             modelBuilder.baseUrl(baseUrl);
         }
-        ChatModel model = modelBuilder.build();
+        StreamingChatModel model = modelBuilder.build();
 
         SystemMessage system = SystemMessage.from(
                 "You are a coding agent at " + workdir + ". Use tools to solve tasks. Act, don't explain.");
@@ -65,7 +73,7 @@ public final class Main {
 
         AgentLoop agent = new AgentLoop(model, system, specs, handlers);
 
-        System.out.println("s02: Tool Use — s01 + 4 more tools");
+        System.out.println("s02: Tool Use — s01 + 4 more tools (streaming, thinking dimmed)");
         System.out.println("Type a question and hit enter. Type q to quit.\n");
 
         List<ChatMessage> history = new ArrayList<>();
@@ -79,9 +87,11 @@ public final class Main {
                     break;
                 }
 
+                // Streaming already printed the model's output as it arrived,
+                // so we don't print reply.text() again here — that would duplicate.
                 AiMessage reply = agent.ask(history, query);
-                if (reply != null && reply.text() != null && !reply.text().isBlank()) {
-                    System.out.println(reply.text());
+                if (reply == null) {
+                    System.out.println("(no reply)");
                 }
                 System.out.println();
             }
@@ -90,10 +100,10 @@ public final class Main {
 
     private static String required(String name) {
         String v = System.getenv(name);
-
         if (v == null || v.isBlank()) {
             throw new IllegalStateException("Missing required environment variable: " + name);
         }
         return v;
     }
 }
+
