@@ -6,9 +6,11 @@ import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.ToolExecutionResultMessage;
 import dev.langchain4j.data.message.UserMessage;
-import dev.langchain4j.model.chat.ChatModel;
+import dev.langchain4j.model.chat.StreamingChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
+import dev.langchain4j.model.chat.response.PartialThinking;
+import dev.langchain4j.model.chat.response.StreamingChatResponseHandler;
 import dev.langchain4j.model.output.FinishReason;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -25,8 +27,13 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Drives {@link AgentLoop} against a scripted {@link ChatModel} stub so we can
- * verify dispatch + termination without hitting the live Anthropic API.
+ * Drives {@link AgentLoop} against a scripted {@link StreamingChatModel} stub.
+ *
+ * <p>Each scripted turn replays:
+ *   1. one {@code onPartialThinking} chunk (so we exercise the dimmed-thinking path),
+ *   2. one or more {@code onPartialResponse} chunks for the visible text,
+ *   3. {@code onCompleteResponse} carrying the same {@link ChatResponse} the
+ *      old test used (tool_use or final text).
  */
 class AgentLoopTest {
 
@@ -50,15 +57,23 @@ class AgentLoopTest {
                 .build());
 
         List<ChatRequest> seen = new ArrayList<>();
-        ChatModel stub = new ChatModel() {
+        StreamingChatModel stub = new StreamingChatModel() {
             @Override
-            public ChatResponse chat(ChatRequest req) {
+            public void chat(ChatRequest req, StreamingChatResponseHandler handler) {
                 seen.add(req);
                 ChatResponse next = scripted.poll();
                 if (next == null) {
-                    throw new IllegalStateException("loop asked for more responses than scripted");
+                    handler.onError(new IllegalStateException(
+                            "loop asked for more responses than scripted"));
+                    return;
                 }
-                return next;
+                // Simulate the model thinking briefly, then emitting text, then
+                // signaling completion. Match the wire-level order Anthropic uses.
+                handler.onPartialThinking(new PartialThinking("Let me think..."));
+                if (next.aiMessage().text() != null) {
+                    handler.onPartialResponse(next.aiMessage().text());
+                }
+                handler.onCompleteResponse(next);
             }
         };
 
@@ -77,8 +92,8 @@ class AgentLoopTest {
         assertTrue(scripted.isEmpty(), "loop should have consumed both scripted responses");
         assertEquals(2, seen.size(), "loop should have made exactly two model calls");
 
-        // After the loop the history must end with: assistant(text) — and the
-        // turn before it must be the tool result message we synthesized.
+        // After the loop the history must end with assistant(text), and at least
+        // one ToolExecutionResultMessage must be present.
         ChatMessage tail = history.get(history.size() - 1);
         assertTrue(tail instanceof AiMessage, "final history message should be assistant text");
 
