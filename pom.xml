@@ -70,13 +70,13 @@
                 </configuration>
             </plugin>
 
-            <!-- Run with: mvn -q exec:java -Dexec.mainClass=com.hb.cc.s08.Main -->
+            <!-- Run with: mvn -q exec:java -Dexec.mainClass=com.hb.cc.s09.Main -->
             <plugin>
                 <groupId>org.codehaus.mojo</groupId>
                 <artifactId>exec-maven-plugin</artifactId>
                 <version>3.5.0</version>
                 <configuration>
-                    <mainClass>com.hb.cc.s08.Main</mainClass>
+                    <mainClass>com.hb.cc.s09.Main</mainClass>
                 </configuration>
             </plugin>
 
