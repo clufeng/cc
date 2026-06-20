@@ -76,7 +76,7 @@
                 <artifactId>exec-maven-plugin</artifactId>
                 <version>3.5.0</version>
                 <configuration>
-                    <mainClass>com.hb.cc.s19.Main</mainClass>
+                    <mainClass>com.hb.cc.s20.Main</mainClass>
                 </configuration>
             </plugin>
 
