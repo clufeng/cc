@@ -115,14 +115,7 @@ public final class Subagent {
                 hooks.triggerPostToolUse(req.name(), parseArgs(req.arguments()), output);
                 results.add(ToolExecutionResultMessage.from(req, output));
             }
-            history.add(UserMessage.from("")); // placeholder; result list is appended below
-            // The Python version appends the result list as a single user
-            // turn. langchain4j expects tool results on a user-role
-            // message; we can only carry one tool result per UserMessage
-            // in the streaming API, so we just attach them to a single
-            // synthetic UserMessage for the sub-agent's own history.
-            // For a teaching example, this is fine — the sub-agent
-            // sees its own tool results in its next turn regardless.
+            history.addAll(results);
         }
 
         // Walk backwards for the last assistant text
