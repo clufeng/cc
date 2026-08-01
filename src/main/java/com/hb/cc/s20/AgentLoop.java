@@ -75,6 +75,8 @@ public final class AgentLoop {
     private final Runnable assembleHook;
     /** s20: todo tracker for round-nudge logic. Optional; may be null. */
     private TodoTracker todoTracker;
+    /** s20: persistent memory system. Optional; may be null. */
+    private Memory memory;
 
     public AgentLoop(StreamingChatModel model,
                      SystemPromptBuilder promptBuilder,
@@ -143,6 +145,24 @@ public final class AgentLoop {
         if (todoTracker != null) {
             todoTracker.roundsSinceTodo = 0;
         }
+
+        // s20/memory: save a pre-compression snapshot for memory extraction fidelity
+        List<ChatMessage> preCompressSnapshot = new ArrayList<>(history);
+
+        // s20/memory: inject relevant memory content into the last user turn
+        if (memory != null && !history.isEmpty()) {
+            String memories = memory.loadMemories(history);
+            if (!memories.isEmpty()) {
+                for (int i = history.size() - 1; i >= 0; i--) {
+                    if (history.get(i) instanceof UserMessage um) {
+                        String text = um.singleText();
+                        history.set(i, UserMessage.from(memories + "\n\n" + text));
+                        break;
+                    }
+                }
+            }
+        }
+
         while (true) {
             // Inject fired cron jobs and completed background tasks BEFORE
             // the next model call. Both arrive asynchronously between
@@ -177,6 +197,18 @@ public final class AgentLoop {
             history.add(aiMessage);
 
             if (finish != FinishReason.TOOL_EXECUTION) {
+                // s20/memory: extract memories + consolidate after the loop ends
+                // (using the pre-compression snapshot for full fidelity)
+                if (memory != null) {
+                    int extracted = memory.extract(preCompressSnapshot);
+                    if (extracted > 0) {
+                        System.out.println("[Memory: extracted " + extracted + " new memories]");
+                    }
+                    int consolidated = memory.consolidate();
+                    if (consolidated > 0) {
+                        System.out.println("[Memory: consolidated -> " + consolidated + " memories]");
+                    }
+                }
                 return aiMessage;
             }
 
@@ -464,5 +496,14 @@ public final class AgentLoop {
 
     public TodoTracker getTodoTracker() {
         return todoTracker;
+    }
+
+    /** s20: inject a Memory. If null, no memory operations happen. */
+    public void setMemory(Memory memory) {
+        this.memory = memory;
+    }
+
+    public Memory getMemory() {
+        return memory;
     }
 }

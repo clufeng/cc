@@ -2,6 +2,7 @@ package com.hb.cc.springai;
 
 import org.springframework.ai.anthropic.AnthropicChatModel;
 import org.springframework.ai.anthropic.AnthropicChatOptions;
+import org.springframework.ai.anthropic.api.AnthropicApi;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.model.ChatModel;
@@ -69,7 +70,8 @@ public final class Main {
 
         AnthropicChatOptions defaultOptions = AnthropicChatOptions.builder()
                 .model(modelId)
-                .maxTokens(8000)
+                .maxTokens(16000)
+                .thinking(AnthropicApi.ThinkingType.ENABLED, 10000)
                 .build();
         org.springframework.ai.anthropic.api.AnthropicApi.Builder apiBuilder =
                 org.springframework.ai.anthropic.api.AnthropicApi.builder().apiKey(apiKey);
@@ -111,6 +113,9 @@ public final class Main {
         SkillRegistry skillRegistry = new SkillRegistry(workdir.resolve("skills"));
         // s20: todo tracker for round-nudge
         TodoTracker todoTracker = new TodoTracker();
+        // Memory: persistent cross-session memory system
+        MemoryConfig memoryConfig = MemoryConfig.defaults(workdir);
+        Memory memory = new Memory(memoryConfig, chatModel);
 
         // Wire the 4 delegate-based tools
         Tools.setCompactDelegate(focus -> "[Compacted]\n\n[summary elided]");
@@ -159,18 +164,20 @@ public final class Main {
         agentRef[0] = new AgentLoop(chatModel, promptBuilder, workdir,
                 initialPool.specs(), initialPool.handlers());
         agentRef[0].setTodoTracker(todoTracker);
+        agentRef[0].setMemory(memory);
         AgentLoop agent = agentRef[0];
 
         System.out.println("springai: s20 port using Spring AI 1.1.8 — "
-                + "27 Lead tools, skill registry, todo nudge, layered compaction");
+                + "27 Lead tools, skill registry, todo nudge, layered compaction, memory");
         System.out.println("Task directory: " + taskStore.tasksDir());
         System.out.println("Worktrees dir:  " + worktreeRegistry.worktreesDir());
         System.out.println("Scheduled jobs: " + durablePath);
         System.out.println("Mailbox dir:    " + mailboxDir);
         System.out.println("Skills dir:     " + workdir.resolve("skills"));
+        System.out.println("Memory dir:     " + memoryConfig.memoryDir());
         System.out.println("Type a question and hit enter. Type q to quit.\n");
 
-        List history = new ArrayList();
+        List<org.springframework.ai.chat.messages.Message> history = new ArrayList<>();
 
         scheduler.start();
         CronQueueProcessor processor = new CronQueueProcessor(
@@ -193,9 +200,7 @@ public final class Main {
                 }
                 history.add(UserMessage.builder().text(query).build());
                 AssistantMessage reply = agent.run(history);
-                if (reply != null && reply.getText() != null && !reply.getText().isBlank()) {
-                    System.out.println(reply.getText());
-                }
+                // streaming already printed the response; just add a blank line
                 System.out.println();
             }
         }

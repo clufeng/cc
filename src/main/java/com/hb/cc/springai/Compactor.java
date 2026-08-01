@@ -49,8 +49,7 @@ public final class Compactor {
      * Estimate the JSON-encoded size of a chat-history list.
      * Used to decide whether to compact.
      */
-    @SuppressWarnings("unchecked")
-    public static int estimateSize(List msgs) {
+    public static int estimateSize(List<org.springframework.ai.chat.messages.Message> msgs) {
         if (msgs == null) return 0;
         try {
             return MAPPER.writeValueAsString(msgs).length();
@@ -85,8 +84,7 @@ public final class Compactor {
      * keeping the most recent {@link #KEEP_RECENT_TOOL_RESULTS}
      * tool results verbatim.
      */
-    @SuppressWarnings("unchecked")
-    public static List microCompact(List msgs) {
+    public static List<org.springframework.ai.chat.messages.Message> microCompact(List<org.springframework.ai.chat.messages.Message> msgs) {
         if (msgs == null) return List.of();
         int totalToolResults = 0;
         for (Object m : msgs) {
@@ -99,15 +97,15 @@ public final class Compactor {
         for (int i = 0; i < msgs.size(); i++) keep.add(Boolean.TRUE);
         int seen = 0;
         for (int i = msgs.size() - 1; i >= 0; i--) {
-            Object m = msgs.get(i);
+            org.springframework.ai.chat.messages.Message m = msgs.get(i);
             if (isToolResultMessage(m)) {
                 seen++;
                 keep.set(i, seen <= KEEP_RECENT_TOOL_RESULTS);
             }
         }
-        List out = new ArrayList<>(msgs.size());
+        List<org.springframework.ai.chat.messages.Message> out = new ArrayList<>(msgs.size());
         for (int i = 0; i < msgs.size(); i++) {
-            Object m = msgs.get(i);
+            org.springframework.ai.chat.messages.Message m = msgs.get(i);
             if (isToolResultMessage(m) && !keep.get(i)) {
                 String body = toolResultText(m);
                 if (body.length() > MICRO_LENGTH_THRESHOLD) {
@@ -128,8 +126,7 @@ public final class Compactor {
      * past {@code maxMessages}. Keeps the first 3 (system context)
      * and the most recent {@code maxMessages - 3}.
      */
-    @SuppressWarnings("unchecked")
-    public static List snipCompact(List msgs, int maxMessages) {
+    public static List<org.springframework.ai.chat.messages.Message> snipCompact(List<org.springframework.ai.chat.messages.Message> msgs, int maxMessages) {
         if (msgs == null || msgs.size() <= maxMessages) {
             return msgs == null ? List.of() : msgs;
         }
@@ -137,7 +134,7 @@ public final class Compactor {
         int tail = maxMessages - head;
         int tailStart = msgs.size() - tail;
         int snipped = tailStart - head;
-        List out = new ArrayList<>(maxMessages + 1);
+        List<org.springframework.ai.chat.messages.Message> out = new ArrayList<>(maxMessages + 1);
         out.addAll(msgs.subList(0, head));
         out.add(UserMessage.builder()
                 .text("[snipped " + snipped + " messages]")

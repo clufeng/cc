@@ -23,15 +23,15 @@ public final class CronQueueProcessor {
 
     private final CronScheduler scheduler;
     private final ReentrantLock agentLock;
-    private final Supplier<List<Message>> historySupplier;
-    private final Consumer<List<Message>> onDrain;
+    private final Supplier<List<org.springframework.ai.chat.messages.Message>> historySupplier;
+    private final Consumer<List<org.springframework.ai.chat.messages.Message>> onDrain;
     private volatile boolean shutdown = false;
     private Thread thread;
 
     public CronQueueProcessor(CronScheduler scheduler,
                               ReentrantLock agentLock,
-                              Supplier<List<Message>> historySupplier,
-                              Consumer<List<Message>> onDrain) {
+                              Supplier<List<org.springframework.ai.chat.messages.Message>> historySupplier,
+                              Consumer<List<org.springframework.ai.chat.messages.Message>> onDrain) {
         this.scheduler = scheduler;
         this.agentLock = agentLock;
         this.historySupplier = historySupplier;
@@ -70,7 +70,7 @@ public final class CronQueueProcessor {
         if (!agentLock.tryLock()) return;
         try {
             if (!scheduler.hasWork()) return;
-            List<Message> history = historySupplier.get();
+            List<org.springframework.ai.chat.messages.Message> history = historySupplier.get();
             if (history == null) return;
             onDrain.accept(history);
         } finally {

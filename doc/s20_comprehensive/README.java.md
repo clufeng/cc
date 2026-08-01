@@ -14,6 +14,9 @@ example adds in this last chapter:
 - **`edit_file` and `glob`** (Lead file/shell set expanded to 5)
 - **`Compactor`** — layered compaction: `tool_result_budget` →
   `snip_compact` → `micro_compact` → `compact_history` (model call)
+- **`Memory`** — persistent cross-session memory: LLM-based relevance
+  selection, keyword fallback, extraction after each turn, consolidation
+  when file count exceeds threshold
 - **`Recovery.withRetry`** — 3-attempt retry on 429/529; swap to
   `FALLBACK_MODEL_ID` after 2 consecutive 529s
 - **`isPromptTooLongError`** → reactive compaction when the model
@@ -37,6 +40,8 @@ example adds in this last chapter:
 | `StreamingToChatModelAdapter` | `StreamingToChatModelAdapter.java` | Bridges the Lead's `StreamingChatModel` to the `ChatModel` the sub-agent needs. |
 | `edit_file` / `glob` | `Tools.java` | Two new file/shell tools. Lead file/shell set is now 5 (bash, read, write, edit, glob). |
 | `compact` / `todo_write` / `load_skill` / `task` | `Tools.java` | 4 new Lead tools. `compact` short-circuits the tool batch. |
+| `Memory` / `MemoryConfig` | `Memory.java`, `MemoryConfig.java` | Persistent `.memory/` dir with YAML-frontmatter `.md` files. LLM select + keyword fallback; extract after each turn; consolidate at threshold. |
+| `AgentLoop.memory` + `setMemory` | `AgentLoop.java` | Inject `<relevant_memories>` into last user turn; extract + consolidate when model stops. |
 | `AgentLoop.todoTracker` + `setTodoTracker` | `AgentLoop.java` | Inject `<reminder>Update your todos.</reminder>` every 3 rounds. |
 | `AgentLoop` compact short-circuit | `AgentLoop.java` | After a `compact` dispatch: append `[Compacted. Continue...]` user message, drop rest of batch. |
 
@@ -66,12 +71,13 @@ mvn -q exec:java
 ```
 
 ```
-s20: Comprehensive Agent -- 27 Lead tools, skill registry, todo nudge, layered compaction
+s20: Comprehensive Agent -- 27 Lead tools, skill registry, todo nudge, layered compaction, memory
 Task directory: <workdir>/.tasks
 Worktrees dir:  <workdir>/.worktrees
 Scheduled jobs: <workdir>/.scheduled_tasks.json
 Mailbox dir:    <workdir>/.mailboxes
 Skills dir:     <workdir>/skills
+Memory dir:     <workdir>/.memory
 Type a question and hit enter. Type q to quit.
 
 s20 >> Set up a todo list and start work on the auth flow
@@ -111,6 +117,10 @@ Lead REPL turn:
   agentLock.lock()
   AgentLoop.run(history):
     todoTracker.roundsSinceTodo = 0
+    preCompressSnapshot = copy(history)
+    if memory != null:
+      memories = memory.loadMemories(history)
+      inject memories into last UserMessage
     while (true):
       drainScheduledJobs(history)
       injectBackgroundNotifications(history)
@@ -140,7 +150,11 @@ Lead REPL turn:
         return truncated
 
       history += assistant(response)
-      if !hasToolUse(response): return
+      if !hasToolUse(response):
+        if memory != null:
+          memory.extract(preCompressSnapshot)
+          memory.consolidate()
+        return
 
       for tool_use in response.content:
         if tool_use.name == "compact":
@@ -244,6 +258,8 @@ Lead REPL turn:
 | `micro_compact` / `snip_compact` | yes | yes |
 | `reactive_compact` | yes | simplified (delegate stub) |
 | `max_tokens` escalation | yes | TODO (loop uses default 8000) |
+| Memory (extract + consolidate) | yes | yes |
+| Memory relevance selection (LLM + keyword) | yes | yes |
 | Todo nudge (3 rounds) | yes | yes |
 | Skills directory scan | yes | yes |
 | Skill front-matter YAML | yes | yes (minimal parser) |
@@ -266,6 +282,7 @@ Lead REPL turn:
 | GlobToolTest | 3 (all new) | 3 |
 | AgentLoopCompactTest | 2 (all new) | 2 |
 | AgentLoopTodoNudgeTest | 1 (all new) | 1 |
+| MemoryTest | 14 (all new) | 14 |
 | All other s12-s19 carry-over | | 329 |
 | **New tests in s20** | **35 new** | |
 | **Carried from s19** | | 329 |

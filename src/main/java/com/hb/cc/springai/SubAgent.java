@@ -40,11 +40,10 @@ public final class SubAgent {
         return spawn(description, model, workdir, subHandlers, List.of());
     }
 
-    @SuppressWarnings("unchecked")
     public static String spawn(String description, ChatModel model,
                                Path workdir, Map<String, ToolHandler> subHandlers,
-                               List extraMessages) {
-        List messages = new ArrayList();
+                               List<org.springframework.ai.chat.messages.Message> extraMessages) {
+        List<org.springframework.ai.chat.messages.Message> messages = new ArrayList<>();
         if (extraMessages != null) messages.addAll(extraMessages);
         messages.add(UserMessage.builder().text(description).build());
 

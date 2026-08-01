@@ -230,7 +230,7 @@ public final class TeammateRunner {
                 + "Use submit_plan when you have a plan to propose.";
         SystemMessage system = new SystemMessage(systemText);
 
-        List history = new ArrayList();
+        List<org.springframework.ai.chat.messages.Message> history = new ArrayList<>();
         history.add(UserMessage.builder().text(prompt).build());
 
         List<ToolDefinition> subSpecs = subSpecifications();
@@ -256,7 +256,7 @@ public final class TeammateRunner {
     }
 
     private boolean runWorkPhase(SystemMessage system,
-                                List history,
+                                List<org.springframework.ai.chat.messages.Message> history,
                                 List<ToolDefinition> subSpecs,
                                 Map<String, ToolHandler> handlers,
                                 String[] lastSummary) {
@@ -359,7 +359,7 @@ public final class TeammateRunner {
         }
     }
 
-    private void reinjectIdentityIfNeeded(List history, String role) {
+    private void reinjectIdentityIfNeeded(List<org.springframework.ai.chat.messages.Message> history, String role) {
         if (history.size() > IDENTITY_REINJECT_THRESHOLD) return;
         String identity = "<identity>You are '" + name + "', role: " + role
                 + ". Continue your work.</identity>";

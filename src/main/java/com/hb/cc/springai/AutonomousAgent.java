@@ -21,14 +21,12 @@ public final class AutonomousAgent {
 
     private AutonomousAgent() {}
 
-    @SuppressWarnings("unchecked")
-    public static String idlePoll(String name, List history,
+    public static String idlePoll(String name, List<org.springframework.ai.chat.messages.Message> history,
                                   MessageBus bus, TaskStore taskStore) {
         return idlePoll(name, history, bus, taskStore, IDLE_POLL_INTERVAL_SECONDS);
     }
 
-    @SuppressWarnings("unchecked")
-    public static String idlePoll(String name, List history,
+    public static String idlePoll(String name, List<org.springframework.ai.chat.messages.Message> history,
                                   MessageBus bus, TaskStore taskStore,
                                   int pollIntervalSec) {
         int iterations = pollIntervalSec > 0
@@ -88,9 +86,8 @@ public final class AutonomousAgent {
         return "timeout";
     }
 
-    @SuppressWarnings("unchecked")
     public static String idlePollNoSleep(String name,
-                                        List history,
+                                        List<org.springframework.ai.chat.messages.Message> history,
                                         MessageBus bus, TaskStore taskStore) {
         return idlePoll(name, history, bus, taskStore, 0);
     }

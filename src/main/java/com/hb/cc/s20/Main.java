@@ -108,6 +108,9 @@ public final class Main {
         SkillRegistry skillRegistry = new SkillRegistry(workdir.resolve("skills"));
         // s20: todo tracker for round-nudge.
         TodoTracker todoTracker = new TodoTracker();
+        // s20: persistent memory system.
+        MemoryConfig memoryConfig = MemoryConfig.defaults(workdir);
+        Memory memory = new Memory(memoryConfig, chatModel);
 
         // s20: wire the 4 new delegate-based tools (compact, todo_write,
         // load_skill, task). compact needs the chatModel for the
@@ -169,15 +172,17 @@ public final class Main {
                 scheduler, agentLock, bus, protocolRegistry, LEAD_NAME,
                 rebuildPool);
         agentRef[0].setTodoTracker(todoTracker);
+        agentRef[0].setMemory(memory);
         AgentLoop agent = agentRef[0];
 
         System.out.println("s20: Comprehensive Agent -- 27 Lead tools, "
-                + "skill registry, todo nudge, layered compaction");
+                + "skill registry, todo nudge, layered compaction, memory");
         System.out.println("Task directory: " + taskStore.tasksDir());
         System.out.println("Worktrees dir:  " + worktreeRegistry.worktreesDir());
         System.out.println("Scheduled jobs: " + durablePath);
         System.out.println("Mailbox dir:    " + mailboxDir);
         System.out.println("Skills dir:     " + workdir.resolve("skills"));
+        System.out.println("Memory dir:     " + memoryConfig.memoryDir());
         System.out.println("Type a question and hit enter. Type q to quit.\n");
 
         List<ChatMessage> history = new ArrayList<>();

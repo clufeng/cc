@@ -25,7 +25,7 @@ hand the tools to the model.
 | File | Purpose |
 |---|---|
 | `Main.java` | Entry point. Builds the Anthropic chat model, wires tools, reads user input from stdin. |
-| `AgentLoop.java` | The driver loop: todo nudge, model call, tool dispatch, compact short-circuit. |
+| `AgentLoop.java` | The driver loop: todo nudge, memory inject/extract, model call, tool dispatch, compact short-circuit. |
 | `ToolHandler.java` | Functional interface `String execute(Map<String, Object>)` — the dispatch contract. |
 | `Tools.java` | 9 Lead tool implementations (`bash`, `read_file`, `write_file`, `edit_file`, `glob`, `compact`, `todo_write`, `load_skill`, `task`). Specs are built as Spring AI `ToolDefinition`s; handlers are wrapped into `FunctionToolCallback`s at call time. |
 | `Compactor.java` | `estimateSize`, `microCompact`, `snipCompact`. Cheap layered compaction helpers. |
@@ -33,6 +33,8 @@ hand the tools to the model.
 | `RecoveryState.java` | Per-turn retry/fallback state. |
 | `SkillRegistry.java` | Scans `<workdir>/skills/<name>/SKILL.md`; `listSkills()` / `loadSkill(name)`. |
 | `SubAgent.java` | One-shot sub-agent: 5 fixed sub-tools, fresh model call, returns final text. |
+| `Memory.java` | Persistent cross-session memory: LLM select + keyword fallback, extract after each turn, consolidate at threshold. |
+| `MemoryConfig.java` | Configuration record (memoryDir, maxRelevantItems=5, consolidateThreshold=10). |
 | `TodoTracker.java` | In-memory todos + `roundsSinceTodo` counter. |
 | `BackgroundTasks.java` | Daemon-thread dispatch and `collectCompleted` notifications. |
 | `BackgroundTask.java` | Per-task status (RUNNING → COMPLETED). |
@@ -86,9 +88,9 @@ export JAVA_HOME=/opt/homebrew/Cellar/openjdk@17/17.0.14/libexec/openjdk.jdk/Con
 mvn -q test
 ```
 
-Expected output: `Tests run: 2618, Failures: 0, Errors: 0,
+Expected output: `Tests run: 2632, Failures: 0, Errors: 0,
 Skipped: 0` (2579 carried from s01..s20 langchain4j packages +
-39 new from the springai package).
+53 new from the springai package).
 
 ## Run
 
@@ -103,8 +105,13 @@ mvn -q exec:java -Dexec.mainClass=com.hb.cc.springai.Main
 ```
 
 ```
-springai: s20 port using Spring AI 1.1.8 — Compactor, Recovery, TodoTracker, SkillRegistry, SubAgent
-Skills dir: <workdir>/skills
+springai: s20 port using Spring AI 1.1.8 — 27 Lead tools, skill registry, todo nudge, layered compaction, memory
+Task directory: <workdir>/.tasks
+Worktrees dir:  <workdir>/.worktrees
+Scheduled jobs: <workdir>/.scheduled_tasks.json
+Mailbox dir:    <workdir>/.mailboxes
+Skills dir:     <workdir>/skills
+Memory dir:     <workdir>/.memory
 Type a question and hit enter. Type q to quit.
 
 springai >> Set up a todo list and start work on the auth flow
@@ -181,6 +188,13 @@ differences from the s20 langchain4j port:
    `AgentLoop#injectTodoReminder` runs at the top of every
    iteration just like the langchain4j port.
 
+10. **Memory uses Spring AI's `ChatModel` for side-queries.**
+    The `Memory` class calls `model.call(new Prompt(...))` for
+    relevance selection, extraction, and consolidation — the same
+    non-streaming `ChatModel` the Lead uses. History is a raw
+    `List` (matching the loop's convention); message text is
+    extracted via `UserMessage.getText()` / `AssistantMessage.getText()`.
+
 ## Layered compaction (Spring AI flavor)
 
 ```
@@ -221,8 +235,9 @@ content.
 | `ToolsTest` | 8 |
 | `BackgroundTasksTest` | 5 |
 | `SystemPromptBuilderTest` | 2 |
-| **Total in springai package** | **39** |
-| **Total across all packages** | **2618** |
+| `MemoryTest` | 14 |
+| **Total in springai package** | **53** |
+| **Total across all packages** | **2632** |
 
 ## What's preserved / new / dropped vs s20 (langchain4j)
 
@@ -241,6 +256,8 @@ content.
 | 30-iteration sub-agent cap | yes | yes |
 | Multi-model fallback (FALLBACK_MODEL_ID) | yes | yes |
 | `compact` short-circuit | yes | yes |
+| Memory (extract + consolidate) | yes | yes |
+| Memory relevance selection (LLM + keyword) | yes | yes |
 | Streaming chat | yes (`AnthropicStreamingChatModel`) | no (uses non-streaming `ChatModel`) |
 | MCP plugin (s19) | yes | yes (MCPClient, MCPTools, McpRegistry, McpToolAssembler) |
 | Cron scheduler (s14) | yes | yes (CronScheduler, CronJob, CronQueueProcessor) |

@@ -12,12 +12,15 @@ import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.ai.model.tool.ToolCallingChatOptions;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.definition.ToolDefinition;
+import reactor.core.publisher.Flux;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Spring AI port of s20's agent loop. Wires the
@@ -46,6 +49,8 @@ public final class AgentLoop {
     private static final String ESC = String.valueOf((char) 27);
     private static final String YELLOW = ESC + "[33m";
     private static final String RED = ESC + "[31m";
+    private static final String DIM = ESC + "[2m";
+    private static final String GRAY = ESC + "[90m";
     private static final String RESET = ESC + "[0m";
 
     private final ChatModel model;
@@ -56,6 +61,8 @@ public final class AgentLoop {
 
     /** Optional todo tracker for round-nudge logic. */
     private TodoTracker todoTracker;
+    /** Optional persistent memory system. */
+    private Memory memory;
 
     public AgentLoop(ChatModel model,
                      SystemPromptBuilder promptBuilder,
@@ -73,11 +80,31 @@ public final class AgentLoop {
      * Drive the conversation until the model stops requesting tools.
      * The {@code history} list is mutated in place.
      */
-    @SuppressWarnings("unchecked")
-    public AssistantMessage run(List history) {
+    public AssistantMessage run(List<org.springframework.ai.chat.messages.Message> history) {
         if (todoTracker != null) {
             todoTracker.roundsSinceTodo = 0;
         }
+
+        // Memory: save a pre-compression snapshot for extraction fidelity
+        List<org.springframework.ai.chat.messages.Message> preCompressSnapshot = new ArrayList<>(history);
+
+        // Memory: inject relevant memory content into the last user turn
+        if (memory != null && !history.isEmpty()) {
+            String memories = memory.loadMemories(history);
+            if (!memories.isEmpty()) {
+                for (int i = history.size() - 1; i >= 0; i--) {
+                    if (history.get(i) instanceof UserMessage um) {
+                        um.getText();
+                        String text = um.getText();
+                        history.set(i, UserMessage.builder()
+                                .text(memories + "\n\n" + text)
+                                .build());
+                        break;
+                    }
+                }
+            }
+        }
+
         while (true) {
             injectTodoReminder(history);
             ChatResponse response;
@@ -94,17 +121,27 @@ public final class AgentLoop {
             }
             AssistantMessage ai = extractAssistant(response);
             history.add(ai);
-            if (ai.getToolCalls() == null || ai.getToolCalls().isEmpty()) {
+            if (ai.getToolCalls().isEmpty()) {
+                // Memory: extract + consolidate after the loop ends
+                if (memory != null) {
+                    int extracted = memory.extract(preCompressSnapshot);
+                    if (extracted > 0) {
+                        System.out.println("[Memory: extracted " + extracted + " new memories]");
+                    }
+                    int consolidated = memory.consolidate();
+                    if (consolidated > 0) {
+                        System.out.println("[Memory: consolidated -> " + consolidated + " memories]");
+                    }
+                }
                 return ai;
             }
             // Tool execution
-            List toolResults = executeRequests(ai, history);
+            List<org.springframework.ai.chat.messages.Message> toolResults = executeRequests(ai, history);
             history.addAll(toolResults);
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private void injectTodoReminder(List history) {
+    private void injectTodoReminder(List<org.springframework.ai.chat.messages.Message> history) {
         if (todoTracker == null) return;
         if (todoTracker.roundsSinceTodo >= 3) {
             history.add(UserMessage.builder()
@@ -114,14 +151,87 @@ public final class AgentLoop {
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private ChatResponse callOnce(List history) {
+    private ChatResponse callOnce(List<org.springframework.ai.chat.messages.Message> history) {
         Prompt prompt = buildPrompt(history);
-        return model.call(prompt);
+        Flux<ChatResponse> flux = model.stream(prompt);
+
+        StringBuilder textBuf = new StringBuilder();
+        List<AssistantMessage.ToolCall> toolCalls = new ArrayList<>();
+        AtomicReference<ChatResponse> lastRef = new AtomicReference<>();
+        AtomicReference<Throwable> errRef = new AtomicReference<>();
+        boolean[] inThinking = {false};
+        CountDownLatch latch = new CountDownLatch(1);
+
+        flux.subscribe(
+            chunk -> {
+                lastRef.set(chunk);
+                List<Generation> gens = chunk.getResults();
+                if (gens == null) return;
+                for (Generation gen : gens) {
+                    if (gen == null) continue;
+                    AssistantMessage out = gen.getOutput();
+                    if (out == null) continue;
+                    Map<String, Object> props = out.getMetadata();
+                    boolean isThinking = props != null && props.containsKey("signature");
+                    String content = out.getText();
+                    List<AssistantMessage.ToolCall> chunkCalls = out.getToolCalls();
+                    if (content == null || content.isEmpty()) {
+                        // might carry tool calls only
+                        if (chunkCalls != null) toolCalls.addAll(chunkCalls);
+                        continue;
+                    }
+                    if (isThinking) {
+                        if (!inThinking[0]) {
+                            System.out.print(DIM + GRAY);
+                            inThinking[0] = true;
+                        }
+                        System.out.print(content);
+                    } else {
+                        if (inThinking[0]) {
+                            System.out.print(RESET + "\n");
+                            inThinking[0] = false;
+                        }
+                        System.out.print(content);
+                        textBuf.append(content);
+                    }
+                    if (chunkCalls != null) toolCalls.addAll(chunkCalls);
+                }
+            },
+            err -> { errRef.set(err); latch.countDown(); },
+                latch::countDown
+        );
+
+        try { latch.await(); } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Streaming interrupted", ie);
+        }
+        if (inThinking[0]) {
+            System.out.print(RESET + "\n");
+        }
+        if (errRef.get() != null) {
+            throw new RuntimeException(errRef.get());
+        }
+
+        // Build aggregated response
+        AssistantMessage aggregated;
+        if (!toolCalls.isEmpty()) {
+            aggregated = AssistantMessage.builder()
+                    .content(textBuf.toString())
+                    .toolCalls(toolCalls)
+                    .build();
+        } else {
+            aggregated = new AssistantMessage(textBuf.toString());
+        }
+        ChatResponse last = lastRef.get();
+        if (last != null && last.getResult() != null
+                && last.getResult().getMetadata() != null) {
+            return new ChatResponse(List.of(new Generation(aggregated,
+                    last.getResult().getMetadata())));
+        }
+        return new ChatResponse(List.of(new Generation(aggregated)));
     }
 
-    @SuppressWarnings("unchecked")
-    private Prompt buildPrompt(List history) {
+    private Prompt buildPrompt(List<org.springframework.ai.chat.messages.Message> history) {
         Map<String, Object> context = SystemPromptBuilder.buildContext(
                 workdir,
                 List.copyOf(handlers.keySet()),
@@ -129,7 +239,7 @@ public final class AgentLoop {
         String systemText = promptBuilder != null
                 ? promptBuilder.get(context)
                 : "You are a coding agent. Act, don't explain.";
-        List messages = new ArrayList();
+        List<org.springframework.ai.chat.messages.Message> messages = new ArrayList<>();
         messages.add(new SystemMessage(systemText));
         messages.addAll(history);
         List<ToolCallback> callbacks = new ArrayList<>();
@@ -144,7 +254,6 @@ public final class AgentLoop {
                 .build());
     }
 
-    @SuppressWarnings("unchecked")
     private static Map<String, Object> parseSchema(String json) {
         if (json == null || json.isBlank()) return Map.of();
         try {
@@ -154,12 +263,12 @@ public final class AgentLoop {
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private List executeRequests(AssistantMessage ai, List history) {
+    private List<org.springframework.ai.chat.messages.Message> executeRequests(AssistantMessage ai, List<org.springframework.ai.chat.messages.Message> history) {
         List<AssistantMessage.ToolCall> calls = ai.getToolCalls();
-        if (calls == null || calls.isEmpty()) return Collections.emptyList();
-        List results = new ArrayList<>(calls.size());
-        boolean compactedNow = false;
+        if (calls.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<org.springframework.ai.chat.messages.Message> results = new ArrayList<>(calls.size());
         for (AssistantMessage.ToolCall call : calls) {
             String name = call.name();
             String raw = call.arguments();
@@ -175,8 +284,7 @@ public final class AgentLoop {
                 results.add(UserMessage.builder()
                         .text(toolResultText(call.id(), output))
                         .build());
-                compactedNow = true;
-                break;
+                break; // history was already mutated by the compact handler.
             }
 
             String output = dispatchSync(name, args);
@@ -197,9 +305,6 @@ public final class AgentLoop {
                     .text(toolResultText(call.id(), output))
                     .build());
         }
-        if (compactedNow) {
-            // history was already mutated by the compact handler.
-        }
         return results;
     }
 
@@ -217,7 +322,6 @@ public final class AgentLoop {
 
     private static AssistantMessage extractAssistant(ChatResponse response) {
         Generation g = response.getResult();
-        if (g == null) return new AssistantMessage("");
         return g.getOutput();
     }
 
@@ -241,8 +345,7 @@ public final class AgentLoop {
         return e;
     }
 
-    @SuppressWarnings("unchecked")
-    public AssistantMessage ask(List history, String userText) {
+    public AssistantMessage ask(List<org.springframework.ai.chat.messages.Message> history, String userText) {
         history.add(UserMessage.builder().text(userText).build());
         return run(history);
     }
@@ -261,5 +364,14 @@ public final class AgentLoop {
 
     public TodoTracker getTodoTracker() {
         return todoTracker;
+    }
+
+    /** Inject a Memory. If null, no memory operations happen. */
+    public void setMemory(Memory memory) {
+        this.memory = memory;
+    }
+
+    public Memory getMemory() {
+        return memory;
     }
 }
