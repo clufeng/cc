@@ -2,6 +2,11 @@ package com.hb.cc.springai;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.opentelemetry.api.common.Attributes;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.SpanKind;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.context.Scope;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.SystemMessage;
 import org.springframework.ai.chat.messages.UserMessage;
@@ -17,8 +22,10 @@ import reactor.core.publisher.Flux;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -81,6 +88,32 @@ public final class AgentLoop {
      * The {@code history} list is mutated in place.
      */
     public AssistantMessage run(List<org.springframework.ai.chat.messages.Message> history) {
+        Span runSpan = Telemetry.startSpan("agent.run", SpanKind.INTERNAL,
+                Attributes.of(Telemetry.GEN_AI_SYSTEM, "anthropic"));
+        // Langfuse: set session/user attributes on the root span
+        runSpan.setAttribute(Telemetry.LANGFUSE_SESSION_ID, Telemetry.sessionId());
+        runSpan.setAttribute(Telemetry.LANGFUSE_USER_ID, "springai-user");
+        if (!history.isEmpty()) {
+            var lastMsg = history.get(history.size() - 1);
+            if (lastMsg instanceof UserMessage um) {
+                runSpan.setAttribute(Telemetry.LANGFUSE_OBSERVATION_INPUT, um.getText());
+            }
+        }
+        try (Scope ignored = runSpan.makeCurrent()) {
+            AssistantMessage result = doRun(history, runSpan);
+            if (result != null && result.getText() != null) {
+                runSpan.setAttribute(Telemetry.LANGFUSE_OBSERVATION_OUTPUT, result.getText());
+            }
+            return result;
+        } catch (Throwable t) {
+            Telemetry.recordError(runSpan, t);
+            throw t;
+        } finally {
+            runSpan.end();
+        }
+    }
+
+    private AssistantMessage doRun(List<org.springframework.ai.chat.messages.Message> history, Span runSpan) {
         if (todoTracker != null) {
             todoTracker.roundsSinceTodo = 0;
         }
@@ -105,7 +138,10 @@ public final class AgentLoop {
             }
         }
 
+        long round = 0;
         while (true) {
+            round++;
+            runSpan.setAttribute(Telemetry.AGENT_LOOP_ROUND, round);
             injectTodoReminder(history);
             ChatResponse response;
             try {
@@ -115,6 +151,7 @@ public final class AgentLoop {
                 String name = cause.getClass().getSimpleName();
                 String msg = String.valueOf(cause.getMessage());
                 System.out.println(RED + "[unrecoverable] " + name + RESET);
+                runSpan.setStatus(StatusCode.ERROR, name);
                 AssistantMessage err = new AssistantMessage("[Error] " + name + ": " + msg);
                 history.add(err);
                 return err;
@@ -124,18 +161,30 @@ public final class AgentLoop {
             if (ai.getToolCalls().isEmpty()) {
                 // Memory: extract + consolidate after the loop ends
                 if (memory != null) {
-                    int extracted = memory.extract(preCompressSnapshot);
-                    if (extracted > 0) {
-                        System.out.println("[Memory: extracted " + extracted + " new memories]");
-                    }
-                    int consolidated = memory.consolidate();
-                    if (consolidated > 0) {
-                        System.out.println("[Memory: consolidated -> " + consolidated + " memories]");
+                    Span memSpan = Telemetry.startSpan("agent.memory", SpanKind.INTERNAL, null);
+                    try (Scope ms = memSpan.makeCurrent()) {
+                        int extracted = memory.extract(preCompressSnapshot);
+                        if (extracted > 0) {
+                            System.out.println("[Memory: extracted " + extracted + " new memories]");
+                        }
+                        int consolidated = memory.consolidate();
+                        if (consolidated > 0) {
+                            System.out.println("[Memory: consolidated -> " + consolidated + " memories]");
+                        }
+                        memSpan.setAttribute("memory.extracted", (long) extracted);
+                        memSpan.setAttribute("memory.consolidated", (long) consolidated);
+                    } catch (Throwable t) {
+                        Telemetry.recordError(memSpan, t);
+                        throw t;
+                    } finally {
+                        memSpan.end();
                     }
                 }
                 return ai;
             }
             // Tool execution
+            runSpan.setAttribute(Telemetry.AGENT_TOOL_CALL_COUNT,
+                    (long) ai.getToolCalls().size());
             List<org.springframework.ai.chat.messages.Message> toolResults = executeRequests(ai, history);
             history.addAll(toolResults);
         }
@@ -152,7 +201,24 @@ public final class AgentLoop {
     }
 
     private ChatResponse callOnce(List<org.springframework.ai.chat.messages.Message> history) {
+        Span llmSpan = Telemetry.startSpan("gen_ai.chat", SpanKind.CLIENT,
+                Attributes.of(
+                        Telemetry.GEN_AI_SYSTEM, "anthropic",
+                        Telemetry.GEN_AI_OPERATION_NAME, "chat"));
+        try (Scope ignored = llmSpan.makeCurrent()) {
+            return doCallOnce(history, llmSpan);
+        } catch (Throwable t) {
+            Telemetry.recordError(llmSpan, t);
+            throw t;
+        } finally {
+            llmSpan.end();
+        }
+    }
+
+    private ChatResponse doCallOnce(List<org.springframework.ai.chat.messages.Message> history, Span llmSpan) {
         Prompt prompt = buildPrompt(history);
+        llmSpan.setAttribute(Telemetry.GEN_AI_REQUEST_MODEL,
+                prompt.getOptions() != null ? String.valueOf(prompt.getOptions().getModel()) : "unknown");
         Flux<ChatResponse> flux = model.stream(prompt);
 
         StringBuilder textBuf = new StringBuilder();
@@ -166,18 +232,16 @@ public final class AgentLoop {
             chunk -> {
                 lastRef.set(chunk);
                 List<Generation> gens = chunk.getResults();
-                if (gens == null) return;
                 for (Generation gen : gens) {
                     if (gen == null) continue;
                     AssistantMessage out = gen.getOutput();
-                    if (out == null) continue;
                     Map<String, Object> props = out.getMetadata();
-                    boolean isThinking = props != null && props.containsKey("signature");
+                    boolean isThinking = props.containsKey("signature");
                     String content = out.getText();
                     List<AssistantMessage.ToolCall> chunkCalls = out.getToolCalls();
                     if (content == null || content.isEmpty()) {
                         // might carry tool calls only
-                        if (chunkCalls != null) toolCalls.addAll(chunkCalls);
+                        toolCalls.addAll(chunkCalls);
                         continue;
                     }
                     if (isThinking) {
@@ -194,7 +258,7 @@ public final class AgentLoop {
                         System.out.print(content);
                         textBuf.append(content);
                     }
-                    if (chunkCalls != null) toolCalls.addAll(chunkCalls);
+                    toolCalls.addAll(chunkCalls);
                 }
             },
             err -> { errRef.set(err); latch.countDown(); },
@@ -212,12 +276,19 @@ public final class AgentLoop {
             throw new RuntimeException(errRef.get());
         }
 
-        // Build aggregated response
+        // Build aggregated response (deduplicate tool calls by id — some models repeat them across chunks)
+        List<AssistantMessage.ToolCall> uniqueCalls = new ArrayList<>();
+        Set<String> seenCallIds = new HashSet<>();
+        for (AssistantMessage.ToolCall tc : toolCalls) {
+            if (tc.id() == null || seenCallIds.add(tc.id())) {
+                uniqueCalls.add(tc);
+            }
+        }
         AssistantMessage aggregated;
-        if (!toolCalls.isEmpty()) {
+        if (!uniqueCalls.isEmpty()) {
             aggregated = AssistantMessage.builder()
                     .content(textBuf.toString())
-                    .toolCalls(toolCalls)
+                    .toolCalls(uniqueCalls)
                     .build();
         } else {
             aggregated = new AssistantMessage(textBuf.toString());
@@ -251,6 +322,7 @@ public final class AgentLoop {
         }
         return new Prompt(messages, ToolCallingChatOptions.builder()
                 .toolCallbacks(callbacks)
+                .internalToolExecutionEnabled(false)  // let our agent loop handle tool calls
                 .build());
     }
 
@@ -269,7 +341,12 @@ public final class AgentLoop {
             return Collections.emptyList();
         }
         List<org.springframework.ai.chat.messages.Message> results = new ArrayList<>(calls.size());
+        Set<String> seenIds = new HashSet<>();  // deduplicate repeated tool_call ids
         for (AssistantMessage.ToolCall call : calls) {
+            // Skip duplicate tool_call ids (some models emit the same id twice)
+            if (call.id() != null && !seenIds.add(call.id())) {
+                continue;
+            }
             String name = call.name();
             String raw = call.arguments();
             Map<String, Object> args = parseArguments(raw);
@@ -309,14 +386,40 @@ public final class AgentLoop {
     }
 
     private String dispatchSync(String name, Map<String, Object> args) {
-        ToolHandler handler = handlers.get(name);
-        if (handler == null) {
-            return "Unknown tool: " + name;
-        }
-        try {
-            return handler.execute(args);
+        Span toolSpan = Telemetry.startSpan("agent.tool." + name, SpanKind.INTERNAL,
+                Attributes.of(Telemetry.GEN_AI_TOOL_NAME, name));
+        // Langfuse: explicit observation type + JSON input/output
+        toolSpan.setAttribute(Telemetry.LANGFUSE_OBSERVATION_TYPE, "span");
+        toolSpan.setAttribute(Telemetry.LANGFUSE_OBSERVATION_INPUT, toJson(args));
+        try (Scope ignored = toolSpan.makeCurrent()) {
+            ToolHandler handler = handlers.get(name);
+            if (handler == null) {
+                toolSpan.setStatus(StatusCode.ERROR, "unknown tool");
+                toolSpan.setAttribute(Telemetry.LANGFUSE_OBSERVATION_OUTPUT,
+                        toJson(Map.of("error", "Unknown tool: " + name)));
+                return "Unknown tool: " + name;
+            }
+            String result = handler.execute(args);
+            toolSpan.setAttribute("tool.result.length", (long) result.length());
+            String truncated = result.length() > 4000 ? result.substring(0, 4000) + "..." : result;
+            toolSpan.setAttribute(Telemetry.LANGFUSE_OBSERVATION_OUTPUT, toJson(truncated));
+            return result;
         } catch (Exception e) {
+            Telemetry.recordError(toolSpan, e);
+            toolSpan.setAttribute(Telemetry.LANGFUSE_OBSERVATION_OUTPUT,
+                    toJson(Map.of("error", String.valueOf(e.getMessage()))));
             return "Error: " + e.getMessage();
+        } finally {
+            toolSpan.end();
+        }
+    }
+
+    /** Serialize a value as a JSON string for Langfuse observation attributes. */
+    private static String toJson(Object value) {
+        try {
+            return MAPPER.writeValueAsString(value);
+        } catch (Exception e) {
+            return "\"" + String.valueOf(value).replace("\"", "\\\"") + "\"";
         }
     }
 

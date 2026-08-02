@@ -62,6 +62,10 @@ public final class Main {
     public static void main(String[] args) throws IOException {
         Path workdir = Paths.get("").toAbsolutePath();
 
+        // ── OpenTelemetry bootstrap ────────────────────────────────────────
+        Telemetry.init();
+        Runtime.getRuntime().addShutdownHook(new Thread(Telemetry::shutdown));
+
         String apiKey = required("ANTHROPIC_API_KEY");
         String modelId = System.getenv().getOrDefault(
                 "ANTHROPIC_MODEL", "claude-sonnet-4-6");
@@ -207,6 +211,7 @@ public final class Main {
 
         processor.shutdown();
         scheduler.shutdown();
+        Telemetry.shutdown();
     }
 
     private static String required(String name) {
